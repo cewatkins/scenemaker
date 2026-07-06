@@ -2,16 +2,16 @@
 # concat-mp4.sh — Concatenate all .mp4 files from ./mp4 (a symlink) into a single output.
 #
 # Usage:
-#   ./concat-mp4.sh [output.mp4]
+#   ./concat-mp4.sh [--by-date] [output.mp4]
 #
 # The ./mp4 directory must be a symlink pointing to whatever content you want to merge.
 # Example:
 #   ln -sfn /path/to/content ./mp4
-#   ./concat-mp4.sh output.mp4
+#   ./concat-mp4.sh --by-date screenmakerbydate.mp4
 #
 # This script:
 #   1. Validates each file with ffprobe (skips corrupt/invalid ones)
-#   2. Sorts by file size (smallest first, largest last)
+#   2. Sorts by file size (smallest first, largest last) or by file date
 #   3. Normalizes all files to a common format (1280x720, h264, aac) via a two-pass process
 #   4. Concatenates the normalized files into the final output
 
@@ -19,7 +19,34 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MP4_DIR="$SCRIPT_DIR/mp4"
-OUTPUT="${1:-$SCRIPT_DIR/output.mp4}"
+SORT_MODE="size"
+OUTPUT="$SCRIPT_DIR/screenmakerbydate.mp4"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --by-date)
+            SORT_MODE="date"
+            ;;
+        --by-size)
+            SORT_MODE="size"
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: ./concat-mp4.sh [--by-date|--by-size] [output.mp4]
+
+Options:
+  --by-date   Sort input files by creation date when available, otherwise mtime.
+  --by-size   Sort input files by size, smallest first. Default.
+  -h, --help  Show this help text.
+EOF
+            exit 0
+            ;;
+        *)
+            OUTPUT="$1"
+            ;;
+    esac
+    shift
+done
 
 # Resolve the symlink to verify it exists
 if [ ! -d "$MP4_DIR" ]; then
@@ -29,9 +56,9 @@ fi
 
 echo "=== Scanning for valid MP4 files ==="
 
-# Collect valid .mp4 files with their sizes, skip tiny/corrupt ones
+# Collect valid .mp4 files with their sort keys, skip tiny/corrupt ones
 declare -a VALID_FILES=()
-declare -a FILE_SIZES=()
+declare -a SORT_KEYS=()
 
 for f in "$MP4_DIR"/*.mp4; do
     [ -f "$f" ] || continue
@@ -46,7 +73,15 @@ for f in "$MP4_DIR"/*.mp4; do
     # Validate with ffprobe
     if ffprobe -v error -show_entries format=duration -of csv=p=0 "$f" >/dev/null 2>&1; then
         VALID_FILES+=("$f")
-        FILE_SIZES+=("$fsize")
+        if [ "$SORT_MODE" = "date" ]; then
+            birth_time=$(stat -c %W "$f" 2>/dev/null || echo -1)
+            if [ "$birth_time" -le 0 ]; then
+                birth_time=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+            fi
+            SORT_KEYS+=("$birth_time")
+        else
+            SORT_KEYS+=("$fsize")
+        fi
         echo "  OK: $(basename "$f") ($((fsize / 1024))KB)"
     else
         echo "  SKIP (invalid): $(basename "$f")"
@@ -61,15 +96,15 @@ fi
 echo ""
 echo "Found ${#VALID_FILES[@]} valid MP4 file(s)"
 
-# Sort files by size (smallest first) using bubble sort on parallel arrays
+# Sort files by the selected key using bubble sort on parallel arrays
 n=${#VALID_FILES[@]}
 for ((i = 0; i < n; i++)); do
     for ((j = 0; j < n - i - 1; j++)); do
-        if [ "${FILE_SIZES[$j]}" -gt "${FILE_SIZES[$((j + 1))]}" ]; then
-            # Swap sizes
-            tmp="${FILE_SIZES[$j]}"
-            FILE_SIZES[$j]="${FILE_SIZES[$((j + 1))]}"
-            FILE_SIZES[$((j + 1))]="$tmp"
+        if [ "${SORT_KEYS[$j]}" -gt "${SORT_KEYS[$((j + 1))]}" ]; then
+            # Swap sort keys
+            tmp="${SORT_KEYS[$j]}"
+            SORT_KEYS[$j]="${SORT_KEYS[$((j + 1))]}"
+            SORT_KEYS[$((j + 1))]="$tmp"
             # Swap files
             tmp="${VALID_FILES[$j]}"
             VALID_FILES[$j]="${VALID_FILES[$((j + 1))]}"
@@ -77,6 +112,8 @@ for ((i = 0; i < n; i++)); do
         fi
     done
 done
+
+echo "Ordering mode: $SORT_MODE"
 
 echo ""
 echo "=== Normalizing files (1280x720, h264, aac) ==="
